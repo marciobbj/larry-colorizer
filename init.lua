@@ -2,7 +2,8 @@
 -- Based on norcalli/nvim-colorizer.lua
 --
 -- Features:
---   • Highlights #RGB, #RRGGBB, #RRGGBBAA (alpha-blended), rgb()/rgba(), hsl()/hsla(), and CSS3 color names
+--   • Highlights #RGB, #RRGGBB, #RRGGBBAA, 0xAARRGGBB (Flutter/Dart/Android), rgb()/rgba(),
+--     Color.fromARGB()/Color.fromRGBO(), hsl()/hsla(), and CSS3 color names
 --   • Modes: "background" (contrasting fg/bg block) or "foreground" (colored text)
 --   • Optional gutter color swatches
 --   • Live updates on open, edit, tab switch, save, and theme change
@@ -12,8 +13,8 @@ local colors = require("colors")
 
 larry.plugin({
   name = "colorizer",
-  version = "1.0.0",
-  description = "Inline color highlighter (#RGB, #RRGGBB, #RRGGBBAA, rgb(), hsl(), CSS names)",
+  version = "1.1.0",
+  description = "Inline color highlighter (#RGB, #RRGGBB, #RRGGBBAA, 0xAARRGGBB, rgb(), hsl(), CSS names)",
   author = "Larry",
 })
 
@@ -28,7 +29,9 @@ local state = {
   rgb_hex = (user_cfg.RGB ~= false),          -- #RGB
   rrggbb_hex = (user_cfg.RRGGBB ~= false),    -- #RRGGBB
   rrggbbaa_hex = (user_cfg.RRGGBBAA ~= false),-- #RRGGBBAA
-  rgb_fn = (user_cfg.rgb_fn ~= false),        -- rgb(...) / rgba(...)
+  aarrggbb_hex = (user_cfg.AARRGGBB ~= false),-- 0xAARRGGBB (Flutter/Dart/Android)
+  aarrggbb_everywhere = (user_cfg.AARRGGBB_everywhere == true),
+  rgb_fn = (user_cfg.rgb_fn ~= false),        -- rgb(...) / rgba(...) / Color.fromARGB / Color.fromRGBO
   hsl_fn = (user_cfg.hsl_fn ~= false),        -- hsl(...) / hsla(...)
   names = (user_cfg.names ~= false),          -- CSS3 named colors
   names_only_style_files = (user_cfg.names_only_style_files ~= false),
@@ -40,6 +43,10 @@ local state = {
 local STYLE_FILETYPES = {
   css = true, scss = true, html = true, xml = true, svg = true,
   toml = true, json = true, yaml = true, conf = true, ini = true,
+}
+
+local ARGB_HEX_FILETYPES = {
+  dart = true, kt = true, kts = true, java = true,
 }
 
 local function active_bg_rgb()
@@ -71,6 +78,52 @@ local function parse_rgb_fn(args_str)
     return nil
   end
   return r, g, b, a
+end
+
+local function parse_byte_channel(tok)
+  local n = tonumber(tok)
+  if n and n >= 0 and n <= 255 then
+    return n
+  end
+  return nil
+end
+
+local function parse_argb_fn(args_str)
+  local normalized = args_str:gsub(",", " ")
+  local toks = {}
+  for tok in normalized:gmatch("%S+") do
+    table.insert(toks, tok)
+  end
+  if #toks ~= 4 then
+    return nil
+  end
+  local a = parse_byte_channel(toks[1])
+  local r = parse_byte_channel(toks[2])
+  local g = parse_byte_channel(toks[3])
+  local b = parse_byte_channel(toks[4])
+  if not (a and r and g and b) then
+    return nil
+  end
+  return r, g, b, a / 255.0
+end
+
+local function parse_rgbo_fn(args_str)
+  local normalized = args_str:gsub(",", " ")
+  local toks = {}
+  for tok in normalized:gmatch("%S+") do
+    table.insert(toks, tok)
+  end
+  if #toks ~= 4 then
+    return nil
+  end
+  local r = parse_byte_channel(toks[1])
+  local g = parse_byte_channel(toks[2])
+  local b = parse_byte_channel(toks[3])
+  local o = colors.parse_alpha(toks[4])
+  if not (r and g and b and o) then
+    return nil
+  end
+  return r, g, b, o
 end
 
 local function parse_hsl_fn(args_str)
@@ -118,7 +171,7 @@ local function make_highlight(line_num, start_col, end_col, r, g, b)
   }, hex
 end
 
-local function scan_line(line_num, line, allow_names, bg_r, bg_g, bg_b, out_hl, out_matches, gutter_by_line)
+local function scan_line(line_num, line, allow_names, allow_argb_hex, bg_r, bg_g, bg_b, out_hl, out_matches, gutter_by_line)
   local len = #line
   if len < 3 then
     return
@@ -181,7 +234,33 @@ local function scan_line(line_num, line, allow_names, bg_r, bg_g, bg_b, out_hl, 
     pos = e + 1
   end
 
-  -- 2. rgb(...) / rgba(...)
+  -- 1b. 0xAARRGGBB (Flutter/Dart/Android) and Color(0xRRGGBB)
+  if state.aarrggbb_hex then
+    pos = 1
+    while pos <= len do
+      local s, e, hex_body = line:find("0[xX](%x+)", pos)
+      if not s then break end
+      if not is_occupied(s, e) and colors.is_hex_boundary(line, s, e) then
+        local hlen = #hex_body
+        local before = line:sub(1, s - 1):lower()
+        local in_color_call = before:match("color%s*%(%s*$") ~= nil
+        if hlen == 8 and (allow_argb_hex or in_color_call) then
+          local r, g, b, a = colors.aarrggbb_to_rgb(hex_body)
+          if r then
+            record(s, e, r, g, b, a)
+          end
+        elseif hlen == 6 and in_color_call then
+          local r, g, b, a = colors.hex_to_rgb(hex_body)
+          if r then
+            record(s, e, r, g, b, a)
+          end
+        end
+      end
+      pos = e + 1
+    end
+  end
+
+  -- 2. rgb(...) / rgba(...) and Flutter Color.fromARGB(...) / Color.fromRGBO(...)
   if state.rgb_fn then
     local lower = line:lower()
     pos = 1
@@ -190,6 +269,32 @@ local function scan_line(line_num, line, allow_names, bg_r, bg_g, bg_b, out_hl, 
       if not s then break end
       if not is_occupied(s, e) and (s == 1 or not colors.is_word_char(lower:sub(s - 1, s - 1))) then
         local r, g, b, a = parse_rgb_fn(args_str)
+        if r then
+          record(s, e, r, g, b, a)
+        end
+      end
+      pos = e + 1
+    end
+
+    pos = 1
+    while pos <= len do
+      local s, e, args_str = lower:find("color%.fromargb%s*%(([^%)]+)%)", pos)
+      if not s then break end
+      if not is_occupied(s, e) and (s == 1 or not colors.is_word_char(lower:sub(s - 1, s - 1))) then
+        local r, g, b, a = parse_argb_fn(args_str)
+        if r then
+          record(s, e, r, g, b, a)
+        end
+      end
+      pos = e + 1
+    end
+
+    pos = 1
+    while pos <= len do
+      local s, e, args_str = lower:find("color%.fromrgbo%s*%(([^%)]+)%)", pos)
+      if not s then break end
+      if not is_occupied(s, e) and (s == 1 or not colors.is_word_char(lower:sub(s - 1, s - 1))) then
+        local r, g, b, a = parse_rgbo_fn(args_str)
         if r then
           record(s, e, r, g, b, a)
         end
@@ -269,6 +374,7 @@ local function refresh_current_buffer()
 
   local ft = larry.buf.filetype()
   local allow_names = state.names and (not state.names_only_style_files or STYLE_FILETYPES[ft] == true)
+  local allow_argb_hex = state.aarrggbb_everywhere or (ARGB_HEX_FILETYPES[ft] == true)
   local bg_r, bg_g, bg_b = active_bg_rgb()
 
   local highlights = {}
@@ -276,7 +382,7 @@ local function refresh_current_buffer()
   local gutter_by_line = {}
 
   for i = 1, limit do
-    scan_line(i, lines[i], allow_names, bg_r, bg_g, bg_b, highlights, matches, gutter_by_line)
+    scan_line(i, lines[i], allow_names, allow_argb_hex, bg_r, bg_g, bg_b, highlights, matches, gutter_by_line)
   end
 
   larry.highlights.set(path, NAMESPACE, highlights)

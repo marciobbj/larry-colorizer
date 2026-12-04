@@ -86,6 +86,21 @@ function M.hex_to_rgb(hex)
   return nil
 end
 
+-- Parse 0xAARRGGBB / AARRGGBB (alpha first, e.g. Dart/Flutter/Android Color(0xFF0A0E17))
+function M.aarrggbb_to_rgb(hex)
+  local clean = hex:gsub("^0[xX]", ""):gsub("^#", "")
+  if #clean == 8 then
+    local a = tonumber(clean:sub(1, 2), 16)
+    local r = tonumber(clean:sub(3, 4), 16)
+    local g = tonumber(clean:sub(5, 6), 16)
+    local b = tonumber(clean:sub(7, 8), 16)
+    if a and r and g and b then
+      return r, g, b, a / 255.0
+    end
+  end
+  return nil
+end
+
 -- Blend RGBA over an opaque background RGB so translucent colors render accurately in terminals.
 function M.blend_alpha(r, g, b, a, bg_r, bg_g, bg_b)
   a = clamp(a or 1.0, 0.0, 1.0)
